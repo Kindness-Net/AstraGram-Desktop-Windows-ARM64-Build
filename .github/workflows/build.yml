@@ -199,7 +199,8 @@ jobs:
           set -euo pipefail
           archive="$(cygpath -m "$GITHUB_WORKSPACE")/.builder-ci/libraries-cache/dependencies.tar.zst"
           mkdir -p build/tmp
-          if zstd -dc "$archive" | tar -xf - -C build/tmp; then
+          # 使用系统 tar 恢复链接，避免目标文件尚未解出时 Git Bash 的 tar 报错。
+          if zstd -dc "$archive" | "$(cygpath -u -S)/tar.exe" -xf - -C build/tmp; then
             echo "restored=true" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::Could not unpack the libraries cache. Dependency stages will check the available outputs."
