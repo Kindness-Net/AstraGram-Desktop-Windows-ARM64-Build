@@ -168,19 +168,58 @@ jobs:
           sparse-checkout: .github/scripts
           persist-credentials: false
 
+      - name: Determine libraries cache keys.
+        id: libs-keys
+        shell: bash
+        env:
+          INPUT_HASH: ${{ hashFiles('scripts/prebuild.py', '.github/scripts/trim_windows_cache.py', 'scripts/build_support/*.py') }}
+        run: |
+          set -euo pipefail
+          fingerprint="${AYUGRAM_TOOLSET_VERSION}-${AYUGRAM_CMAKE_TOOLSET}-${INPUT_HASH}"
+          echo "prefix=${CACHE_KEY_PREFIX}bundle-v1-${fingerprint}-" >> "$GITHUB_OUTPUT"
+          echo "legacy=${CACHE_KEY_PREFIX}${fingerprint}" >> "$GITHUB_OUTPUT"
+
+      # 归档只含相对 build/tmp 的路径，runner 工作区切换盘符时仍解到固定短路径。
       - name: Restore libraries cache.
         id: cache-libs
+        uses: actions/cache/restore@v6
+        with:
+          path: .builder-ci/libraries-cache
+          key: ${{ steps.libs-keys.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ steps.libs-keys.outputs.prefix }}
+            ${{ env.CACHE_KEY_PREFIX }}bundle-v1-
+
+      - name: Unpack libraries cache.
+        id: unpack-libs
+        if: steps.cache-libs.outputs.cache-matched-key != ''
+        shell: bash
+        working-directory: ${{ env.SHORT_WORKSPACE }}
+        run: |
+          set -euo pipefail
+          archive="$(cygpath -m "$GITHUB_WORKSPACE")/.builder-ci/libraries-cache/dependencies.tar.zst"
+          mkdir -p build/tmp
+          if zstd -dc "$archive" | tar -xf - -C build/tmp; then
+            echo "restored=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Could not unpack the libraries cache. Dependency stages will check the available outputs."
+            rm -rf build/tmp/Libraries build/tmp/ThirdParty
+          fi
+          rm -f "$archive"
+
+      - name: Restore legacy libraries cache.
+        id: cache-libs-legacy
+        if: steps.unpack-libs.outputs.restored != 'true'
         uses: actions/cache/restore@v6
         with:
           path: |
             ${{ env.SHORT_WORKSPACE }}\build\tmp\Libraries
             ${{ env.SHORT_WORKSPACE }}\build\tmp\ThirdParty
-          key: ${{ env.CACHE_KEY_PREFIX }}${{ env.AYUGRAM_TOOLSET_VERSION }}-${{ env.AYUGRAM_CMAKE_TOOLSET }}-${{ hashFiles('scripts/prebuild.py', '.github/scripts/trim_windows_cache.py', 'scripts/build_support/*.py') }}
-          restore-keys: ${{ env.CACHE_KEY_PREFIX }}
+          key: ${{ steps.libs-keys.outputs.legacy }}
 
       # 缓存归档保不住符号链接，msys2 的 mtab 与 dev 由运行时重建
       - name: Clean broken msys2 links.
-        if: steps.cache-libs.outputs.cache-matched-key != ''
+        if: steps.unpack-libs.outputs.restored == 'true' || steps.cache-libs-legacy.outputs.cache-matched-key != ''
         shell: bash
         working-directory: ${{ env.SHORT_WORKSPACE }}
         run: |
@@ -192,7 +231,7 @@ jobs:
       - name: Free up disk space.
         shell: bash
         env:
-          CACHE_HIT: ${{ steps.cache-libs.outputs.cache-hit }}
+          CACHE_HIT: ${{ (steps.unpack-libs.outputs.restored == 'true' && startsWith(steps.cache-libs.outputs.cache-matched-key, steps.libs-keys.outputs.prefix)) || steps.cache-libs-legacy.outputs.cache-hit == 'true' }}
         run: |
           set -euo pipefail
           free_gb=$(df -BG --output=avail /c | tail -1 | tr -dc '0-9')
@@ -236,22 +275,50 @@ jobs:
 
       - name: Build dependencies.
         id: build-dependencies
-        shell: cmd
+        shell: bash
         working-directory: ${{ env.SHORT_WORKSPACE }}
-        run: python scripts/prebuild.py
+        run: |
+          set -euo pipefail
+          log=$(mktemp)
+          trap 'rm -f "$log"' EXIT
+          python scripts/prebuild.py | tee "$log"
+          built=$(tr -d '\r' < "$log" | sed -nE 's/^[[:space:]]*([0-9]+) stage\(s\) built$/\1/p')
+          case "$built" in
+            ''|*[!0-9]*)
+              echo "::error::Could not read the number of rebuilt dependency stages."
+              exit 1
+              ;;
+          esac
+          echo "built=$built" >> "$GITHUB_OUTPUT"
 
       # 中间产物不入库可把缓存压到 10 GB 限制内，恢复后阶段标记仍完整
       # Qt 6 的 cmake 配置引用安装目录里的 objects-*，裁掉会让 arm64 配置阶段直接失败
       - name: Trim intermediate build files.
         id: trim-dependencies
+        if: >-
+          steps.unpack-libs.outputs.restored != 'true' ||
+          !startsWith(steps.cache-libs.outputs.cache-matched-key, steps.libs-keys.outputs.prefix) ||
+          steps.build-dependencies.outputs.built != '0'
         shell: cmd
         working-directory: ${{ env.SHORT_WORKSPACE }}
         run: python .github/scripts/trim_windows_cache.py build/tmp/Libraries build/tmp/ThirdParty
 
-      # 依赖和裁剪成功后先清旧缓存，再上传；应用失败不会丢失依赖成果。
+      - name: Pack libraries cache.
+        id: pack-libs
+        if: steps.trim-dependencies.outcome == 'success'
+        shell: bash
+        working-directory: ${{ env.SHORT_WORKSPACE }}
+        run: |
+          set -euo pipefail
+          directory="$(cygpath -m "$GITHUB_WORKSPACE")/.builder-ci/libraries-cache"
+          mkdir -p "$directory"
+          tar --posix -cf - -C build/tmp Libraries ThirdParty |
+            zstd -T0 -f -o "$directory/dependencies.tar.zst"
+
+      # 每次更新使用运行号作为后缀，重编结果能够替换同一依赖配方的旧归档。
       - name: Prepare libraries cache update.
         id: prepare-libs
-        if: steps.build-dependencies.outcome == 'success' && steps.trim-dependencies.outcome == 'success'
+        if: steps.pack-libs.outcome == 'success'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -260,15 +327,13 @@ jobs:
         run: |
           python .builder-ci/.github/scripts/prepare_cache_save.py \
             --prefix "$CACHE_PREFIX" --key "$CURRENT_KEY" \
-            "${{ env.SHORT_WORKSPACE }}/build/tmp/Libraries" "${{ env.SHORT_WORKSPACE }}/build/tmp/ThirdParty"
+            .builder-ci/libraries-cache
 
       - name: Save libraries cache.
         if: steps.prepare-libs.outputs.save == 'true'
         uses: actions/cache/save@v6
         with:
-          path: |
-            ${{ env.SHORT_WORKSPACE }}\build\tmp\Libraries
-            ${{ env.SHORT_WORKSPACE }}\build\tmp\ThirdParty
+          path: .builder-ci/libraries-cache
           key: ${{ steps.cache-libs.outputs.cache-primary-key }}
 
       # build.py 读取 AYUGRAM_CCACHE 接入编译器。
