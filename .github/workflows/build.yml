@@ -140,26 +140,6 @@ jobs:
           path: .builder-ci/submodules-cache
           key: ${{ env.SUBMODULES_PREFIX }}${{ steps.fingerprints.outputs.submodules_hash }}
 
-      - name: Populate submodules.
-        id: populate-submodules
-        shell: bash
-        run: |
-          set -euo pipefail
-          archive=".builder-ci/submodules-cache/submodules.tar.zst"
-          if [ "${{ steps.cache-submodules.outputs.cache-hit }}" = "true" ] && [ -f "$archive" ]; then
-            echo "Restoring submodules from cache..."
-            zstd -dc "$archive" | "$(cygpath -u -S)/tar.exe" -xf -
-            rm -f "$archive"
-            echo "source=cache" >> "$GITHUB_OUTPUT"
-          else
-            echo "Cloning submodules in parallel..."
-            git submodule update --init --recursive --depth 1 --jobs 8
-            mkdir -p .builder-ci/submodules-cache
-            paths_file="$(cygpath -u "$RUNNER_TEMP")/submodule-paths.txt"
-            tar --posix --exclude='.git' -cf - -T "$paths_file" | zstd -T0 -3 -f -o "$archive"
-            echo "source=clone" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Validate source request.
         if: ${{ !inputs.build_only }}
         shell: bash
@@ -206,7 +186,7 @@ jobs:
             *) echo "Source SHA is not an ancestor of main: $status" >&2; exit 1 ;;
           esac
 
-      # subst 会被 Python 和 Qt 还原成长路径，多线程复制到物理短目录后再编译。
+      # 先复制主仓到物理短目录，再直接将子模块解包到短目录，避免二次复制及 robocopy 符号链接权限问题。
       - name: Create short build workspace.
         id: workspace
         shell: cmd
@@ -214,6 +194,28 @@ jobs:
           robocopy "%GITHUB_WORKSPACE%" "%SHORT_WORKSPACE%" /MIR /MT:16 /XD "%GITHUB_WORKSPACE%\.git" "%GITHUB_WORKSPACE%\.builder-ci" /R:2 /W:1 /NFL /NDL /NJH /NJS /NP
           if %ERRORLEVEL% GEQ 8 exit /b %ERRORLEVEL%
           exit /b 0
+
+      - name: Populate submodules into short workspace.
+        id: populate-submodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          short_m=$(cygpath -m "$SHORT_WORKSPACE")
+          archive=".builder-ci/submodules-cache/submodules.tar.zst"
+          if [ "${{ steps.cache-submodules.outputs.cache-hit }}" = "true" ] && [ -f "$archive" ]; then
+            echo "Restoring submodules directly into $SHORT_WORKSPACE..."
+            zstd -dc "$archive" | "$(cygpath -u -S)/tar.exe" -xf - -C "$short_m"
+            rm -f "$archive"
+            echo "source=cache" >> "$GITHUB_OUTPUT"
+          else
+            echo "Cloning submodules in parallel..."
+            git submodule update --init --recursive --depth 1 --jobs 8
+            mkdir -p .builder-ci/submodules-cache
+            paths_file="$(cygpath -u "$RUNNER_TEMP")/submodule-paths.txt"
+            tar --posix --exclude='.git' -cf - -T "$paths_file" | zstd -T0 -3 -f -o "$archive"
+            zstd -dc "$archive" | "$(cygpath -u -S)/tar.exe" -xf - -C "$short_m"
+            echo "source=clone" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up MSVC.
         uses: ilammy/msvc-dev-cmd@v1
