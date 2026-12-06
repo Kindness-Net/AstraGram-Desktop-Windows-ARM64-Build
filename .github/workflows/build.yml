@@ -35,8 +35,8 @@ on:
         type: string
 
 permissions:
-  contents: read
-  # 同分支同架构的缓存更新需要删除旧条目
+  contents: write
+  # 同分支同架构的缓存更新需要删除旧条目，并托管冷依赖 Release。
   actions: write
 
 concurrency:
@@ -51,26 +51,30 @@ jobs:
 
     env:
       BUILD_JOBS: '4'
-      # 传给 scripts/build_support，按行指定目标平台与工具链
       ASTRAGRAM_TARGET: &target winarm64
-      # ARM64 镜像已移除 14.51；14.52.37025 起修复了 FFmpeg 编译错误。
       ASTRAGRAM_TOOLSET_VERSION: &toolset_version '14.52'
       ASTRAGRAM_CMAKE_TOOLSET: &cmake_toolset v145
-      ASTRAGRAM_CMAKE_GENERATOR: &cmake_generator 'Visual Studio 18 2026'
-      # 旧版源码使用同一组值重建。
+      ASTRAGRAM_CMAKE_GENERATOR: &cmake_generator 'Ninja Multi-Config'
+      ASTRAGRAM_USE_LLD: '1'
       AYUGRAM_TARGET: *target
       AYUGRAM_TOOLSET_VERSION: *toolset_version
       AYUGRAM_CMAKE_TOOLSET: *cmake_toolset
       AYUGRAM_CMAKE_GENERATOR: *cmake_generator
       AYUGRAM_VCVARS_ARCH: arm64
       SHORT_WORKSPACE: 'C:\w'
-      CACHE_KEY_PREFIX: win-libs-arm64-
-      # 发布包哈希与 GitHub 发布页的 digest 一致，升级版本时两项一起改
+      LEGACY_LIBS_PREFIX: win-libs-arm64-
+      DEPS_RELEASE_PREFIX: deps-win-arm64-v2-
+      SUBMODULES_PREFIX: win-submodules-arm64-v1-
+      RUST_CACHE_PREFIX: win-twidget-rust-arm64-v1-
       CCACHE_PACKAGE: ccache-4.14-windows-aarch64
       CCACHE_SHA256: baa07085f68f75ea033d6f8d8fe6b53b7f353050bd191e299ff27e131cc3d787
       CCACHE_TAG: v4.14
-      # 与依赖缓存共用仓库 10 GB 配额，两者合计须留有余量
-      CCACHE_MAXSIZE: 4G
+      # 冷依赖已迁至公开 Release，10 GB Actions Cache 全部留给热编译与子模块。
+      CCACHE_MAXSIZE: 7G
+      CCACHE_COMPRESSLEVEL: '4'
+      CCACHE_LIMIT_MULTIPLE: '0.90'
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+      CCACHE_DEPEND: '1'
       CCACHE_KEY_PREFIX: win-ccache-arm64-
 
     steps:
@@ -79,6 +83,15 @@ jobs:
         run: |
           set -euo pipefail
           test "$GITHUB_ACTOR" = "KiritoXDone"
+
+      - name: Configure Windows Defender exclusions.
+        shell: pwsh
+        run: |
+          foreach ($path in @($env:SHORT_WORKSPACE, $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP)) {
+            if ($path) {
+              try { Add-MpPreference -ExclusionPath $path -ErrorAction SilentlyContinue } catch {}
+            }
+          }
 
       - name: Enable Git long paths.
         shell: bash
@@ -92,7 +105,7 @@ jobs:
         with:
           repository: Kindness-Net/AstraGram-Desktop
           ref: ${{ inputs.source_sha }}
-          submodules: recursive
+          submodules: false
           fetch-depth: 1
           persist-credentials: false
 
@@ -100,6 +113,52 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+
+      - name: Check out cache maintenance scripts.
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: .builder-ci
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Compute source fingerprints.
+        id: fingerprints
+        shell: bash
+        run: |
+          set -euo pipefail
+          python .builder-ci/.github/scripts/submodules_cache.py fingerprints \
+            --repo . \
+            --rust-extra "${ASTRAGRAM_TARGET}-${ASTRAGRAM_TOOLSET_VERSION}" \
+            --paths-file "$(cygpath -m "$RUNNER_TEMP")/submodule-paths.txt"
+
+      - name: Restore submodules cache.
+        id: cache-submodules
+        uses: actions/cache/restore@v6
+        with:
+          path: .builder-ci/submodules-cache
+          key: ${{ env.SUBMODULES_PREFIX }}${{ steps.fingerprints.outputs.submodules_hash }}
+
+      - name: Populate submodules.
+        id: populate-submodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=".builder-ci/submodules-cache/submodules.tar.zst"
+          if [ "${{ steps.cache-submodules.outputs.cache-hit }}" = "true" ] && [ -f "$archive" ]; then
+            echo "Restoring submodules from cache..."
+            zstd -dc "$archive" | "$(cygpath -u -S)/tar.exe" -xf -
+            rm -f "$archive"
+            echo "source=cache" >> "$GITHUB_OUTPUT"
+          else
+            echo "Cloning submodules in parallel..."
+            git submodule update --init --recursive --depth 1 --jobs 8
+            mkdir -p .builder-ci/submodules-cache
+            paths_file="$(cygpath -u "$RUNNER_TEMP")/submodule-paths.txt"
+            tar --posix --exclude='.git' -cf - -T "$paths_file" | zstd -T0 -3 -f -o "$archive"
+            echo "source=clone" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Validate source request.
         if: ${{ !inputs.build_only }}
@@ -141,18 +200,18 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(awk '$1 == "AppVersionStrSmall" { print $2 }' Telegram/build/version)" = "$VERSION"
           test "$(awk '$1 == "AppUpdateVersion" { print $2 }' Telegram/build/version)" = "$APP_UPDATE_VERSION"
-          status=$(gh api "repos/Kindness-Kismet/AstraGram-Desktop/compare/${SOURCE_SHA}...main" --jq '.status')
+          status=$(gh api "repos/Kindness-Net/AstraGram-Desktop/compare/${SOURCE_SHA}...main" --jq '.status')
           case "$status" in
             identical|ahead) ;;
             *) echo "Source SHA is not an ancestor of main: $status" >&2; exit 1 ;;
           esac
 
-      # subst 会被 Python 和 Qt 还原成长路径，复制到物理短目录后再编译。
+      # subst 会被 Python 和 Qt 还原成长路径，多线程复制到物理短目录后再编译。
       - name: Create short build workspace.
         id: workspace
         shell: cmd
         run: |
-          robocopy "%GITHUB_WORKSPACE%" "%SHORT_WORKSPACE%" /MIR /XD "%GITHUB_WORKSPACE%\.git" /R:2 /W:1
+          robocopy "%GITHUB_WORKSPACE%" "%SHORT_WORKSPACE%" /MIR /MT:16 /XD "%GITHUB_WORKSPACE%\.git" "%GITHUB_WORKSPACE%\.builder-ci" /R:2 /W:1 /NFL /NDL /NJH /NJS /NP
           if %ERRORLEVEL% GEQ 8 exit /b %ERRORLEVEL%
           exit /b 0
 
@@ -162,69 +221,78 @@ jobs:
           arch: ${{ env.AYUGRAM_VCVARS_ARCH }}
           toolset: ${{ env.ASTRAGRAM_TOOLSET_VERSION }}
 
-      # 每个架构独占一个仓库，整体缓存各自享有完整的 10 GB 配额。
-      - name: Check out cache maintenance scripts.
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ github.repository }}
-          ref: ${{ github.sha }}
-          path: .builder-ci
-          sparse-checkout: .github/scripts
-          persist-credentials: false
-
-      - name: Determine libraries cache keys.
+      - name: Determine libraries fingerprint.
         id: libs-keys
         shell: bash
         env:
-          INPUT_HASH: ${{ hashFiles('scripts/prebuild.py', '.github/scripts/trim_windows_cache.py', 'scripts/build_support/*.py') }}
+          INPUT_HASH: ${{ hashFiles('scripts/prebuild.py', '.github/scripts/trim_windows_cache.py', 'scripts/build_support/recipes.py', 'scripts/build_support/recipes_arm64.py', 'scripts/build_support/recipes_rust.py', 'scripts/build_support/recipe.py', 'scripts/build_support/dependency_*.py', 'scripts/build_support/qt_*_patch.py', 'scripts/build_support/patches/**') }}
         run: |
           set -euo pipefail
-          fingerprint="${ASTRAGRAM_TOOLSET_VERSION}-${ASTRAGRAM_CMAKE_TOOLSET}-${INPUT_HASH}"
-          echo "prefix=${CACHE_KEY_PREFIX}bundle-v1-${fingerprint}-" >> "$GITHUB_OUTPUT"
-          echo "legacy=${CACHE_KEY_PREFIX}${fingerprint}" >> "$GITHUB_OUTPUT"
+          short_hash="${INPUT_HASH:0:20}"
+          tag="${DEPS_RELEASE_PREFIX}${ASTRAGRAM_TOOLSET_VERSION}-${ASTRAGRAM_CMAKE_TOOLSET}-${short_hash}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
-      # 归档只含相对 build/tmp 的路径，runner 工作区切换盘符时仍解到固定短路径。
-      - name: Restore libraries cache.
-        id: cache-libs
+      - name: Download libraries from GitHub Releases.
+        id: release-libs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python .builder-ci/.github/scripts/release_deps.py download \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "${{ steps.libs-keys.outputs.tag }}" \
+            --fallback-prefix "${{ env.DEPS_RELEASE_PREFIX }}${{ env.ASTRAGRAM_TOOLSET_VERSION }}-${{ env.ASTRAGRAM_CMAKE_TOOLSET }}-" \
+            --output-dir "$(cygpath -m "$RUNNER_TEMP")/deps-release"
+
+      - name: Unpack Release libraries.
+        id: unpack-release-libs
+        if: steps.release-libs.outputs.hit != 'miss'
+        shell: bash
+        working-directory: ${{ env.SHORT_WORKSPACE }}
+        run: |
+          set -euo pipefail
+          deps_dir="$(cygpath -m "$RUNNER_TEMP")/deps-release"
+          mkdir -p build/tmp
+          if python "$(cygpath -m "$GITHUB_WORKSPACE")/.builder-ci/.github/scripts/release_deps.py" \
+            reassemble --input-dir "$deps_dir" \
+            | zstd -dc | "$(cygpath -u -S)/tar.exe" -xf - -C build/tmp; then
+            echo "restored=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Could not unpack Release libraries; falling back."
+            rm -rf build/tmp/Libraries build/tmp/ThirdParty
+          fi
+          rm -rf "$(cygpath -u "$RUNNER_TEMP")/deps-release"
+
+      # 首次迁移：若 Release 尚未建立，回退读取旧 Actions Cache 避免从零重编。
+      - name: Restore legacy libraries cache.
+        id: cache-libs-legacy
+        if: steps.unpack-release-libs.outputs.restored != 'true'
         uses: actions/cache/restore@v6
         with:
           path: .builder-ci/libraries-cache
-          key: ${{ steps.libs-keys.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ env.LEGACY_LIBS_PREFIX }}bundle-v1-migration
           restore-keys: |
-            ${{ steps.libs-keys.outputs.prefix }}
-            ${{ env.CACHE_KEY_PREFIX }}bundle-v1-
+            ${{ env.LEGACY_LIBS_PREFIX }}bundle-v1-
 
-      - name: Unpack libraries cache.
-        id: unpack-libs
-        if: steps.cache-libs.outputs.cache-matched-key != ''
+      - name: Unpack legacy libraries cache.
+        id: unpack-legacy-libs
+        if: steps.unpack-release-libs.outputs.restored != 'true' && steps.cache-libs-legacy.outputs.cache-matched-key != ''
         shell: bash
         working-directory: ${{ env.SHORT_WORKSPACE }}
         run: |
           set -euo pipefail
           archive="$(cygpath -m "$GITHUB_WORKSPACE")/.builder-ci/libraries-cache/dependencies.tar.zst"
           mkdir -p build/tmp
-          # 使用系统 tar 恢复链接，避免目标文件尚未解出时 Git Bash 的 tar 报错。
-          if zstd -dc "$archive" | "$(cygpath -u -S)/tar.exe" -xf - -C build/tmp; then
+          if [ -f "$archive" ] && zstd -dc "$archive" | "$(cygpath -u -S)/tar.exe" -xf - -C build/tmp; then
             echo "restored=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::Could not unpack the libraries cache. Dependency stages will check the available outputs."
             rm -rf build/tmp/Libraries build/tmp/ThirdParty
           fi
-          rm -f "$archive"
+          rm -rf "$(cygpath -u "$GITHUB_WORKSPACE")/.builder-ci/libraries-cache"
 
-      - name: Restore legacy libraries cache.
-        id: cache-libs-legacy
-        if: steps.unpack-libs.outputs.restored != 'true'
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            ${{ env.SHORT_WORKSPACE }}\build\tmp\Libraries
-            ${{ env.SHORT_WORKSPACE }}\build\tmp\ThirdParty
-          key: ${{ steps.libs-keys.outputs.legacy }}
-
-      # 缓存归档保不住符号链接，msys2 的 mtab 与 dev 由运行时重建
       - name: Clean broken msys2 links.
-        if: steps.unpack-libs.outputs.restored == 'true' || steps.cache-libs-legacy.outputs.cache-matched-key != ''
+        if: steps.unpack-release-libs.outputs.restored == 'true' || steps.unpack-legacy-libs.outputs.restored == 'true'
         shell: bash
         working-directory: ${{ env.SHORT_WORKSPACE }}
         run: |
@@ -232,61 +300,38 @@ jobs:
           rm -f build/tmp/ThirdParty/msys64/etc/mtab
           rm -rf build/tmp/ThirdParty/msys64/dev || true
 
-      # 缓存命中且磁盘宽裕时跳过清理；全量依赖编译前必须清出空间
       - name: Free up disk space.
+        if: steps.release-libs.outputs.hit != 'exact' || steps.unpack-release-libs.outputs.restored != 'true'
         shell: bash
-        env:
-          CACHE_HIT: ${{ (steps.unpack-libs.outputs.restored == 'true' && startsWith(steps.cache-libs.outputs.cache-matched-key, steps.libs-keys.outputs.prefix)) || steps.cache-libs-legacy.outputs.cache-hit == 'true' }}
         run: |
           set -euo pipefail
           free_gb=$(df -BG --output=avail /c | tail -1 | tr -dc '0-9')
-          echo "free space on C: ${free_gb} GiB (cache hit: ${CACHE_HIT})"
-          if test "$CACHE_HIT" = "true" && test "$free_gb" -ge 60; then
-            echo "cache hit with enough free space, skipping cleanup"
+          echo "free space on C: ${free_gb} GiB"
+          if test "$free_gb" -ge 80; then
+            echo "enough free space, skipping cleanup"
             exit 0
           fi
-          rm -rf "/c/Program Files/dotnet" || true
-          rm -rf "/c/Program Files (x86)/Android" || true
-          rm -rf "/c/Program Files/Microsoft SDKs/Azure" || true
-          rm -rf "/c/Program Files/Microsoft SQL Server" || true
-          rm -rf "/c/Program Files (x86)/Microsoft SQL Server" || true
-          rm -rf "/c/Program Files/MongoDB" || true
-          rm -rf "/c/Program Files/MySQL" || true
-          rm -rf "/c/Program Files/PostgreSQL" || true
-          rm -rf "/c/Program Files/R" || true
-          rm -rf "/c/Program Files/Amazon" || true
-          rm -rf "/c/Program Files/LLVM" || true
-          rm -rf "/c/Program Files (x86)/LLVM" || true
-          rm -rf "/c/Program Files/nodejs" || true
-          rm -rf "/c/Program Files/Microsoft Service Fabric" || true
-          rm -rf "/c/Program Files/Microsoft SDKs/Service Fabric" || true
-          rm -rf /c/Miniconda || true
-          rm -rf /c/PostgreSQL || true
-          rm -rf /c/cabal || true
-          rm -rf /c/ghcup || true
-          rm -rf /c/mingw64 || true
-          rm -rf /c/msys64 || true
-          rm -rf /c/Strawberry || true
-          rm -rf /c/vcpkg || true
-          rm -rf /c/hostedtoolcache/windows/go || true
-          rm -rf /c/hostedtoolcache/windows/node || true
-          rm -rf /c/hostedtoolcache/windows/PyPy || true
-          rm -rf /c/hostedtoolcache/windows/Ruby || true
-          rm -rf /c/hostedtoolcache/windows/Java_Temurin-Hotspot_jdk || true
-          find /c/hostedtoolcache/windows/Python -mindepth 1 -maxdepth 1 \
-            -type d ! -name 3.12.10 -exec rm -rf {} + || true
+          rm -rf "/c/Program Files/dotnet" "/c/Program Files (x86)/Android" \
+            "/c/Program Files/Microsoft SDKs/Azure" "/c/Program Files/Microsoft SQL Server" \
+            "/c/Program Files (x86)/Microsoft SQL Server" "/c/Program Files/MongoDB" \
+            "/c/Program Files/MySQL" "/c/Program Files/PostgreSQL" "/c/Program Files/R" \
+            "/c/Program Files/Amazon" "/c/Program Files/nodejs" \
+            /c/Miniconda /c/PostgreSQL /c/cabal /c/ghcup /c/mingw64 /c/msys64 \
+            /c/Strawberry /c/vcpkg /c/hostedtoolcache/windows/go \
+            /c/hostedtoolcache/windows/node /c/hostedtoolcache/windows/PyPy \
+            /c/hostedtoolcache/windows/Ruby /c/hostedtoolcache/windows/Java_Temurin-Hotspot_jdk || true
           df -h /c || true
-          df -h /d || true
 
       - name: Build dependencies.
         id: build-dependencies
+        if: steps.release-libs.outputs.hit != 'exact' || steps.unpack-release-libs.outputs.restored != 'true'
         shell: bash
         working-directory: ${{ env.SHORT_WORKSPACE }}
         run: |
           set -euo pipefail
           log=$(mktemp)
           trap 'rm -f "$log"' EXIT
-          python scripts/prebuild.py | tee "$log"
+          python scripts/prebuild.py --jobs "$BUILD_JOBS" | tee "$log"
           built=$(tr -d '\r' < "$log" | sed -nE 's/^[[:space:]]*([0-9]+) stage\(s\) built$/\1/p')
           case "$built" in
             ''|*[!0-9]*)
@@ -296,50 +341,85 @@ jobs:
           esac
           echo "built=$built" >> "$GITHUB_OUTPUT"
 
-      # 中间产物不入库可把缓存压到 10 GB 限制内，恢复后阶段标记仍完整
-      # Qt 6 的 cmake 配置引用安装目录里的 objects-*，裁掉会让 arm64 配置阶段直接失败
-      - name: Trim intermediate build files.
-        id: trim-dependencies
-        if: >-
-          steps.unpack-libs.outputs.restored != 'true' ||
-          !startsWith(steps.cache-libs.outputs.cache-matched-key, steps.libs-keys.outputs.prefix) ||
-          steps.build-dependencies.outputs.built != '0'
-        shell: cmd
-        working-directory: ${{ env.SHORT_WORKSPACE }}
-        run: python .github/scripts/trim_windows_cache.py build/tmp/Libraries build/tmp/ThirdParty
-
-      - name: Pack libraries cache.
-        id: pack-libs
-        if: steps.trim-dependencies.outcome == 'success'
+      - name: Trim and publish libraries Release.
+        id: publish-libs
+        if: steps.release-libs.outputs.hit != 'exact' || steps.unpack-release-libs.outputs.restored != 'true'
         shell: bash
         working-directory: ${{ env.SHORT_WORKSPACE }}
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          directory="$(cygpath -m "$GITHUB_WORKSPACE")/.builder-ci/libraries-cache"
-          mkdir -p "$directory"
-          tar --posix -cf - -C build/tmp Libraries ThirdParty |
-            zstd -T0 -f -o "$directory/dependencies.tar.zst"
+          python .github/scripts/trim_windows_cache.py build/tmp/Libraries build/tmp/ThirdParty
+          archive_m="$(cygpath -m "$RUNNER_TEMP")/dependencies.tar.zst"
+          archive_u="$(cygpath -u "$RUNNER_TEMP")/dependencies.tar.zst"
+          tar --posix -cf - -C build/tmp Libraries ThirdParty | zstd -T0 -3 -f -o "$archive_m"
+          size=$(stat -c %s "$archive_u")
+          echo "Slimmed Windows ARM64 dependency archive: ${size} bytes"
+          python "$(cygpath -m "$GITHUB_WORKSPACE")/.builder-ci/.github/scripts/release_deps.py" upload \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "${{ steps.libs-keys.outputs.tag }}" \
+            --prefix "${{ env.DEPS_RELEASE_PREFIX }}" \
+            --input-file "$archive_m" \
+            --keep 2
+          rm -f "$archive_u"
+          echo "published=true" >> "$GITHUB_OUTPUT"
 
-      # 每次更新使用运行号作为后缀，重编结果能够替换同一依赖配方的旧归档。
-      - name: Prepare libraries cache update.
-        id: prepare-libs
-        if: steps.pack-libs.outcome == 'success'
+      # Release 依赖就位后立即清理旧 Actions Cache 依赖，腾出全部 10 GB 给热缓存。
+      - name: Retire legacy libraries cache.
+        if: steps.release-libs.outputs.hit == 'exact' || steps.publish-libs.outputs.published == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          CACHE_PREFIX: ${{ env.CACHE_KEY_PREFIX }}
-          CURRENT_KEY: ${{ steps.cache-libs.outputs.cache-primary-key }}
+        run: |
+          python .builder-ci/.github/scripts/prepare_cache_save.py \
+            --retire-only \
+            --retire-prefix "$LEGACY_LIBS_PREFIX"
+
+      - name: Prepare submodules cache update.
+        id: prepare-submodules
+        if: steps.populate-submodules.outputs.source == 'clone'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_PREFIX: ${{ env.SUBMODULES_PREFIX }}
+          CURRENT_KEY: ${{ steps.cache-submodules.outputs.cache-primary-key }}
         run: |
           python .builder-ci/.github/scripts/prepare_cache_save.py \
             --prefix "$CACHE_PREFIX" --key "$CURRENT_KEY" \
-            .builder-ci/libraries-cache
+            --protect-prefix "$CCACHE_KEY_PREFIX" \
+            --protect-prefix "$RUST_CACHE_PREFIX" \
+            --max-repo-bytes 9200000000 \
+            .builder-ci/submodules-cache
 
-      - name: Save libraries cache.
-        if: steps.prepare-libs.outputs.save == 'true'
+      - name: Save submodules cache.
+        if: steps.prepare-submodules.outputs.save == 'true'
         uses: actions/cache/save@v6
         with:
-          path: .builder-ci/libraries-cache
-          key: ${{ steps.cache-libs.outputs.cache-primary-key }}
+          path: .builder-ci/submodules-cache
+          key: ${{ steps.cache-submodules.outputs.cache-primary-key }}
+
+      - name: Clean submodules archive.
+        if: always()
+        shell: bash
+        run: rm -rf .builder-ci/submodules-cache
+
+      - name: Restore prebuilt Rust widget helper.
+        id: cache-rust
+        uses: actions/cache/restore@v6
+        with:
+          path: .builder-ci/rust-cache
+          key: ${{ env.RUST_CACHE_PREFIX }}${{ steps.fingerprints.outputs.rust_hash }}
+
+      - name: Export prebuilt Rust widget helper path.
+        shell: bash
+        run: |
+          set -euo pipefail
+          lib="$(cygpath -w "$GITHUB_WORKSPACE")\\.builder-ci\\rust-cache\\twidget_helper_ffi.lib"
+          if [ -f ".builder-ci/rust-cache/twidget_helper_ffi.lib" ]; then
+            echo "ASTRAGRAM_PREBUILT_WIDGET_HELPER_RUST=$lib" >> "$GITHUB_ENV"
+            echo "Using cached twidget_helper_ffi.lib"
+          fi
 
       - name: Install ccache.
         shell: bash
@@ -357,48 +437,112 @@ jobs:
           echo "AYUGRAM_CCACHE=$ccache" >> "$GITHUB_ENV"
           echo "CCACHE_DIR=$(cygpath -w "$temp/ccache-data")" >> "$GITHUB_ENV"
 
-      # 依赖缓存换代完成后，恢复当前架构的应用编译缓存
       - name: Restore compiler cache.
         id: cache-ccache
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ${{ env.CCACHE_KEY_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: ${{ env.CCACHE_KEY_PREFIX }}
+          key: ${{ env.CCACHE_KEY_PREFIX }}v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ env.CCACHE_KEY_PREFIX }}v2-
+            ${{ env.CCACHE_KEY_PREFIX }}
 
       - name: Build AstraGram Desktop.
+        id: build-app
         shell: cmd
         working-directory: ${{ env.SHORT_WORKSPACE }}
         run: |
           "%ASTRAGRAM_CCACHE%" -z || exit /b 1
           python scripts/build.py --jobs %BUILD_JOBS% --pack --clean-pack
 
-      - name: Count ccache misses.
+      - name: Stage prebuilt Rust widget helper for caching.
+        id: stage-rust
+        if: ${{ !cancelled() && steps.cache-rust.outputs.cache-hit != 'true' }}
+        shell: bash
+        working-directory: ${{ env.SHORT_WORKSPACE }}
+        run: |
+          set -euo pipefail
+          built="build/tmp/out/widget_helper_rust/twidget_helper_ffi.lib"
+          if [ -f "$built" ]; then
+            dest="$(cygpath -u "$GITHUB_WORKSPACE")/.builder-ci/rust-cache"
+            mkdir -p "$dest"
+            cp -f "$built" "$dest/twidget_helper_ffi.lib"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Prepare Rust cache update.
+        id: prepare-rust
+        if: ${{ !cancelled() && steps.stage-rust.outputs.ready == 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_PREFIX: ${{ env.RUST_CACHE_PREFIX }}
+          CURRENT_KEY: ${{ steps.cache-rust.outputs.cache-primary-key }}
+        run: |
+          python .builder-ci/.github/scripts/prepare_cache_save.py \
+            --prefix "$CACHE_PREFIX" --key "$CURRENT_KEY" \
+            --protect-prefix "$CCACHE_KEY_PREFIX" \
+            --protect-prefix "$SUBMODULES_PREFIX" \
+            --max-repo-bytes 9200000000 \
+            .builder-ci/rust-cache
+
+      - name: Save prebuilt Rust widget helper cache.
+        if: ${{ !cancelled() && steps.prepare-rust.outputs.save == 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: .builder-ci/rust-cache
+          key: ${{ steps.cache-rust.outputs.cache-primary-key }}
+
+      - name: Count ccache stats and prune stale objects.
         id: ccache-stats
+        if: ${{ !cancelled() && steps.build-app.outcome != 'skipped' }}
         shell: bash
         run: |
           set -euo pipefail
           ccache=$(cygpath -u "$ASTRAGRAM_CCACHE")
           "$ccache" --show-stats
+          hits=$("$ccache" --print-stats | tr -d '\r' | awk -F'\t' '$1=="direct_cache_hit"||$1=="preprocessed_cache_hit"{s+=$2} END{print s+0}')
           misses=$("$ccache" --print-stats | tr -d '\r' | sed -n 's/^cache_miss\t//p' | head -1)
           case "$misses" in (*[!0-9]*|'') misses=0;; esac
+          # 构建期享有 7G 无驱逐池，上传前清理 14 天未命中的死对象控制体积。
+          "$ccache" --evict-older-than=14d --cleanup
+          echo "hits=$hits" >> "$GITHUB_OUTPUT"
           echo "misses=$misses" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Windows ARM64 Build Metrics"
+            echo "- Deps source: \`${{ steps.release-libs.outputs.hit }}\` (\`${{ steps.libs-keys.outputs.tag }}\`)"
+            echo "- Submodules: \`${{ steps.populate-submodules.outputs.source }}\`"
+            echo "- Rust widget helper: \`${{ steps.cache-rust.outputs.cache-hit == 'true' && 'cache-hit' || 'rebuilt' }}\`"
+            echo "- ccache: **${hits} hits / ${misses} misses**"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Prepare compiler cache update.
         id: prepare-ccache
-        if: fromJSON(steps.ccache-stats.outputs.misses) > 300
+        if: >-
+          !cancelled() &&
+          steps.ccache-stats.outcome == 'success' &&
+          (fromJSON(steps.ccache-stats.outputs.misses) >= 25 || !startsWith(steps.cache-ccache.outputs.cache-matched-key, format('{0}v2-', env.CCACHE_KEY_PREFIX)))
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           CACHE_PREFIX: ${{ env.CCACHE_KEY_PREFIX }}
           CURRENT_KEY: ${{ steps.cache-ccache.outputs.cache-primary-key }}
+          DEPS_ON_RELEASE: ${{ steps.release-libs.outputs.hit == 'exact' || steps.publish-libs.outputs.published == 'true' }}
         run: |
+          retire_args=()
+          if [ "$DEPS_ON_RELEASE" = "true" ]; then
+            retire_args+=(--retire-prefix "$LEGACY_LIBS_PREFIX")
+          fi
           python .builder-ci/.github/scripts/prepare_cache_save.py \
             --prefix "$CACHE_PREFIX" --key "$CURRENT_KEY" \
+            --protect-prefix "$SUBMODULES_PREFIX" \
+            --protect-prefix "$RUST_CACHE_PREFIX" \
+            --max-repo-bytes 9200000000 \
+            "${retire_args[@]}" \
             "$CCACHE_DIR"
 
       - name: Save compiler cache.
-        if: steps.prepare-ccache.outputs.save == 'true'
+        if: ${{ !cancelled() && steps.prepare-ccache.outputs.save == 'true' }}
         uses: actions/cache/save@v6
         with:
           path: ${{ env.CCACHE_DIR }}
