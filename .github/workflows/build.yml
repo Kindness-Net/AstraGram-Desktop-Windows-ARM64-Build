@@ -50,8 +50,7 @@ jobs:
     timeout-minutes: 359
 
     env:
-      # 4 核 16 GB 的 runner，Release 不带调试信息后内存足够 3 路并发
-      BUILD_JOBS: '3'
+      BUILD_JOBS: '4'
       # 传给 scripts/build_support，按行指定目标平台与工具链
       AYUGRAM_TARGET: winarm64
       # ARM64 镜像已移除 14.51；14.52.37025 起修复了 FFmpeg 编译错误。
