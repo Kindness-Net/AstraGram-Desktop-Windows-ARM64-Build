@@ -52,11 +52,16 @@ jobs:
     env:
       BUILD_JOBS: '4'
       # 传给 scripts/build_support，按行指定目标平台与工具链
-      AYUGRAM_TARGET: winarm64
+      ASTRAGRAM_TARGET: &target winarm64
       # ARM64 镜像已移除 14.51；14.52.37025 起修复了 FFmpeg 编译错误。
-      AYUGRAM_TOOLSET_VERSION: '14.52'
-      AYUGRAM_CMAKE_TOOLSET: v145
-      AYUGRAM_CMAKE_GENERATOR: 'Visual Studio 18 2026'
+      ASTRAGRAM_TOOLSET_VERSION: &toolset_version '14.52'
+      ASTRAGRAM_CMAKE_TOOLSET: &cmake_toolset v145
+      ASTRAGRAM_CMAKE_GENERATOR: &cmake_generator 'Visual Studio 18 2026'
+      # 旧版源码使用同一组值重建。
+      AYUGRAM_TARGET: *target
+      AYUGRAM_TOOLSET_VERSION: *toolset_version
+      AYUGRAM_CMAKE_TOOLSET: *cmake_toolset
+      AYUGRAM_CMAKE_GENERATOR: *cmake_generator
       AYUGRAM_VCVARS_ARCH: arm64
       SHORT_WORKSPACE: 'C:\w'
       CACHE_KEY_PREFIX: win-libs-arm64-
@@ -155,7 +160,7 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: ${{ env.AYUGRAM_VCVARS_ARCH }}
-          toolset: ${{ env.AYUGRAM_TOOLSET_VERSION }}
+          toolset: ${{ env.ASTRAGRAM_TOOLSET_VERSION }}
 
       # 每个架构独占一个仓库，整体缓存各自享有完整的 10 GB 配额。
       - name: Check out cache maintenance scripts.
@@ -174,7 +179,7 @@ jobs:
           INPUT_HASH: ${{ hashFiles('scripts/prebuild.py', '.github/scripts/trim_windows_cache.py', 'scripts/build_support/*.py') }}
         run: |
           set -euo pipefail
-          fingerprint="${AYUGRAM_TOOLSET_VERSION}-${AYUGRAM_CMAKE_TOOLSET}-${INPUT_HASH}"
+          fingerprint="${ASTRAGRAM_TOOLSET_VERSION}-${ASTRAGRAM_CMAKE_TOOLSET}-${INPUT_HASH}"
           echo "prefix=${CACHE_KEY_PREFIX}bundle-v1-${fingerprint}-" >> "$GITHUB_OUTPUT"
           echo "legacy=${CACHE_KEY_PREFIX}${fingerprint}" >> "$GITHUB_OUTPUT"
 
@@ -336,7 +341,6 @@ jobs:
           path: .builder-ci/libraries-cache
           key: ${{ steps.cache-libs.outputs.cache-primary-key }}
 
-      # build.py 读取 AYUGRAM_CCACHE 接入编译器。
       - name: Install ccache.
         shell: bash
         env:
@@ -348,7 +352,9 @@ jobs:
             --pattern "$CCACHE_PACKAGE.zip" --output "$temp/ccache.zip"
           echo "$CCACHE_SHA256  $temp/ccache.zip" | sha256sum -c -
           python -m zipfile -e "$temp/ccache.zip" "$temp"
-          echo "AYUGRAM_CCACHE=$(cygpath -w "$temp/$CCACHE_PACKAGE/ccache.exe")" >> "$GITHUB_ENV"
+          ccache=$(cygpath -w "$temp/$CCACHE_PACKAGE/ccache.exe")
+          echo "ASTRAGRAM_CCACHE=$ccache" >> "$GITHUB_ENV"
+          echo "AYUGRAM_CCACHE=$ccache" >> "$GITHUB_ENV"
           echo "CCACHE_DIR=$(cygpath -w "$temp/ccache-data")" >> "$GITHUB_ENV"
 
       # 依赖缓存换代完成后，恢复当前架构的应用编译缓存
@@ -364,7 +370,7 @@ jobs:
         shell: cmd
         working-directory: ${{ env.SHORT_WORKSPACE }}
         run: |
-          "%AYUGRAM_CCACHE%" -z || exit /b 1
+          "%ASTRAGRAM_CCACHE%" -z || exit /b 1
           python scripts/build.py --jobs %BUILD_JOBS% --pack --clean-pack
 
       - name: Count ccache misses.
@@ -372,7 +378,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ccache=$(cygpath -u "$AYUGRAM_CCACHE")
+          ccache=$(cygpath -u "$ASTRAGRAM_CCACHE")
           "$ccache" --show-stats
           misses=$("$ccache" --print-stats | tr -d '\r' | sed -n 's/^cache_miss\t//p' | head -1)
           case "$misses" in (*[!0-9]*|'') misses=0;; esac
