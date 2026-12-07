@@ -51,7 +51,6 @@ jobs:
 
     env:
       BUILD_JOBS: '4'
-      WARM_BUILD_JOBS: '6'
       ASTRAGRAM_TARGET: &target winarm64
       ASTRAGRAM_TOOLSET_VERSION: &toolset_version '14.52'
       ASTRAGRAM_CMAKE_TOOLSET: &cmake_toolset v145
@@ -484,12 +483,9 @@ jobs:
         id: build-app
         shell: cmd
         working-directory: ${{ env.SHORT_WORKSPACE }}
-        env:
-          EFFECTIVE_BUILD_JOBS: ${{ steps.cache-ccache.outputs.cache-matched-key != '' && env.WARM_BUILD_JOBS || env.BUILD_JOBS }}
         run: |
-          echo Using build jobs: %EFFECTIVE_BUILD_JOBS%
           "%ASTRAGRAM_CCACHE%" -z || exit /b 1
-          python scripts/build.py --jobs %EFFECTIVE_BUILD_JOBS% --pack --clean-pack
+          python scripts/build.py --jobs %BUILD_JOBS% --pack --clean-pack
 
       - name: Stage prebuilt Rust widget helper for caching.
         id: stage-rust
