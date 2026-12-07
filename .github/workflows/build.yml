@@ -51,7 +51,7 @@ jobs:
 
     env:
       BUILD_JOBS: '4'
-      WARM_BUILD_JOBS: '6'
+      WARM_BUILD_JOBS: '8'
       ASTRAGRAM_TARGET: &target winarm64
       ASTRAGRAM_TOOLSET_VERSION: &toolset_version '14.52'
       ASTRAGRAM_CMAKE_TOOLSET: &cmake_toolset v145
@@ -62,7 +62,7 @@ jobs:
       AYUGRAM_CMAKE_TOOLSET: *cmake_toolset
       AYUGRAM_CMAKE_GENERATOR: *cmake_generator
       AYUGRAM_VCVARS_ARCH: arm64
-      SHORT_WORKSPACE: 'C:\w'
+      SHORT_WORKSPACE: 'D:\w'
       LEGACY_LIBS_PREFIX: win-libs-arm64-
       DEPS_RELEASE_PREFIX: deps-win-arm64-v2-
       SUBMODULES_PREFIX: win-submodules-arm64-v1-
@@ -70,10 +70,10 @@ jobs:
       CCACHE_PACKAGE: ccache-4.14.3-windows-aarch64
       CCACHE_SHA256: 4c12ee652936c83b7730ff16f93c86e9e905a91aed9549ce1304185f33c8b3e4
       CCACHE_TAG: v4.14.3
-      # 冷依赖已迁至公开 Release，10 GB Actions Cache 全部留给热编译与子模块。
-      CCACHE_MAXSIZE: 7G
+      # 冷依赖已迁至公开 Release，单个完整热工作集约 1.6 GB，限制 2.5G 自动 LRU 淘汰旧代死对象。
+      CCACHE_MAXSIZE: 2.5G
       CCACHE_COMPRESSLEVEL: '4'
-      CCACHE_LIMIT_MULTIPLE: '0.90'
+      CCACHE_LIMIT_MULTIPLE: '0.85'
       CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
       CCACHE_DEPEND: '1'
       CCACHE_INODECACHE: '1'
@@ -335,8 +335,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          free_gb=$(df -BG --output=avail /c | tail -1 | tr -dc '0-9')
-          echo "free space on C: ${free_gb} GiB"
+          free_gb=$(df -BG --output=avail /d | tail -1 | tr -dc '0-9')
+          echo "free space on D: ${free_gb} GiB"
           if test "$free_gb" -ge 80; then
             echo "enough free space, skipping cleanup"
             exit 0
@@ -350,7 +350,7 @@ jobs:
             /c/Strawberry /c/vcpkg /c/hostedtoolcache/windows/go \
             /c/hostedtoolcache/windows/node /c/hostedtoolcache/windows/PyPy \
             /c/hostedtoolcache/windows/Ruby /c/hostedtoolcache/windows/Java_Temurin-Hotspot_jdk || true
-          df -h /c || true
+          df -h /c /d || true
 
       - name: Build dependencies.
         id: build-dependencies
@@ -477,10 +477,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ${{ env.CCACHE_KEY_PREFIX }}v2-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ env.CCACHE_KEY_PREFIX }}v3-d-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            ${{ env.CCACHE_KEY_PREFIX }}v2-
-            ${{ env.CCACHE_KEY_PREFIX }}
+            ${{ env.CCACHE_KEY_PREFIX }}v3-d-
 
       - name: Build AstraGram Desktop.
         id: build-app
@@ -538,37 +537,25 @@ jobs:
         run: |
           set -euo pipefail
           ccache=$(cygpath -u "$ASTRAGRAM_CCACHE")
-          "$ccache" --show-stats -v
-          python - <<'PY'
-          import os, time
-          from pathlib import Path
-          root = Path(os.environ["CCACHE_DIR"])
-          now = time.time()
-          buckets = {"<2h": [0, 0], "2h-12h": [0, 0], ">12h": [0, 0]}
-          for p in root.rglob("*"):
-              if not p.is_file():
-                  continue
-              st = p.stat()
-              age = now - st.st_mtime
-              key = "<2h" if age < 7200 else ("2h-12h" if age < 43200 else ">12h")
-              buckets[key][0] += 1
-              buckets[key][1] += st.st_size
-          for k, (cnt, sz) in buckets.items():
-              print(f"ccache age {k}: {cnt} files, {sz / (1024 * 1024):.1f} MiB")
-          PY
+          before_bytes=$(python -c 'import os; from pathlib import Path; print(sum(p.stat().st_size for p in Path(os.environ["CCACHE_DIR"]).rglob("*") if p.is_file()))')
+          "$ccache" --show-stats
           hits=$("$ccache" --print-stats | tr -d '\r' | awk -F'\t' '$1=="direct_cache_hit"||$1=="preprocessed_cache_hit"{s+=$2} END{print s+0}')
           misses=$("$ccache" --print-stats | tr -d '\r' | sed -n 's/^cache_miss\t//p' | head -1)
           case "$misses" in (*[!0-9]*|'') misses=0;; esac
-          # 构建期享有 7G 无驱逐池，上传前清理 14 天未命中的死对象控制体积。
+          # 按 CCACHE_MAXSIZE 做 LRU 瘦身并清理 14 天未命中的旧对象。
           "$ccache" --evict-older-than=14d --cleanup
+          after_bytes=$(python -c 'import os; from pathlib import Path; print(sum(p.stat().st_size for p in Path(os.environ["CCACHE_DIR"]).rglob("*") if p.is_file()))')
+          pruned_bytes=$(( before_bytes > after_bytes ? before_bytes - after_bytes : 0 ))
+          echo "ccache size: $((before_bytes / 1048576)) MiB -> $((after_bytes / 1048576)) MiB (pruned $((pruned_bytes / 1048576)) MiB)"
           echo "hits=$hits" >> "$GITHUB_OUTPUT"
           echo "misses=$misses" >> "$GITHUB_OUTPUT"
+          echo "pruned_bytes=$pruned_bytes" >> "$GITHUB_OUTPUT"
           {
             echo "### Windows ARM64 Build Metrics"
             echo "- Deps source: \`${{ steps.release-libs.outputs.hit }}\` (\`${{ steps.libs-keys.outputs.tag }}\`)"
             echo "- Submodules: \`${{ steps.populate-submodules.outputs.source }}\`"
             echo "- Rust widget helper: \`${{ steps.cache-rust.outputs.cache-hit == 'true' && 'cache-hit' || 'rebuilt' }}\`"
-            echo "- ccache: **${hits} hits / ${misses} misses**"
+            echo "- ccache: **${hits} hits / ${misses} misses** ($((after_bytes / 1048576)) MiB)"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Prepare compiler cache update.
@@ -576,7 +563,7 @@ jobs:
         if: >-
           !cancelled() &&
           steps.ccache-stats.outcome == 'success' &&
-          (fromJSON(steps.ccache-stats.outputs.misses) >= 25 || !startsWith(steps.cache-ccache.outputs.cache-matched-key, format('{0}v2-', env.CCACHE_KEY_PREFIX)))
+          (fromJSON(steps.ccache-stats.outputs.misses) >= 25 || fromJSON(steps.ccache-stats.outputs.pruned_bytes) >= 524288000 || !startsWith(steps.cache-ccache.outputs.cache-matched-key, format('{0}v3-d-', env.CCACHE_KEY_PREFIX)))
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
