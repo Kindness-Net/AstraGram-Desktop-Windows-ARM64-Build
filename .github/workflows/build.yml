@@ -51,6 +51,7 @@ jobs:
 
     env:
       BUILD_JOBS: '4'
+      WARM_BUILD_JOBS: '6'
       ASTRAGRAM_TARGET: &target winarm64
       ASTRAGRAM_TOOLSET_VERSION: &toolset_version '14.52'
       ASTRAGRAM_CMAKE_TOOLSET: &cmake_toolset v145
@@ -66,15 +67,16 @@ jobs:
       DEPS_RELEASE_PREFIX: deps-win-arm64-v2-
       SUBMODULES_PREFIX: win-submodules-arm64-v1-
       RUST_CACHE_PREFIX: win-twidget-rust-arm64-v1-
-      CCACHE_PACKAGE: ccache-4.14-windows-aarch64
-      CCACHE_SHA256: baa07085f68f75ea033d6f8d8fe6b53b7f353050bd191e299ff27e131cc3d787
-      CCACHE_TAG: v4.14
+      CCACHE_PACKAGE: ccache-4.14.4-windows-aarch64
+      CCACHE_SHA256: e69a95ddc9772eb14dda60fd1e0cbb7b4b16f8a92f130654139f7f3edebc2b15
+      CCACHE_TAG: v4.14.4
       # 冷依赖已迁至公开 Release，10 GB Actions Cache 全部留给热编译与子模块。
       CCACHE_MAXSIZE: 7G
       CCACHE_COMPRESSLEVEL: '4'
       CCACHE_LIMIT_MULTIPLE: '0.90'
       CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
       CCACHE_DEPEND: '1'
+      CCACHE_INODECACHE: '1'
       CCACHE_KEY_PREFIX: win-ccache-arm64-
 
     steps:
@@ -90,10 +92,22 @@ jobs:
       - name: Configure Windows Defender exclusions.
         shell: pwsh
         run: |
-          foreach ($path in @($env:SHORT_WORKSPACE, $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP)) {
-            if ($path) {
-              try { Add-MpPreference -ExclusionPath $path -ErrorAction SilentlyContinue } catch {}
-            }
+          Get-Volume | Where-Object DriveLetter | Select-Object DriveLetter, FileSystem, @{N='SizeGB';E={[math]::Round($_.Size/1GB,1)}}, @{N='FreeGB';E={[math]::Round($_.SizeRemaining/1GB,1)}} | Format-Table -AutoSize
+          try {
+            Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop
+            Write-Host "Windows Defender real-time monitoring disabled."
+          } catch {
+            Write-Host "Falling back to batch Defender exclusions: $($_.Exception.Message)"
+            $paths = @(
+              $env:SHORT_WORKSPACE,
+              $env:GITHUB_WORKSPACE,
+              $env:RUNNER_TEMP,
+              'C:\Program Files\Microsoft Visual Studio',
+              'C:\Program Files (x86)\Windows Kits',
+              'C:\Program Files\Git'
+            ) | Where-Object { $_ }
+            $procs = @('ccache.exe', 'cl.exe', 'lld-link.exe', 'link.exe', 'lib.exe', 'cmake.exe', 'ninja.exe', 'tar.exe', 'zstd.exe', 'python.exe', 'moc.exe', 'rcc.exe')
+            try { Add-MpPreference -ExclusionPath $paths -ExclusionProcess $procs -ErrorAction SilentlyContinue } catch {}
           }
 
       - name: Enable Git long paths.
@@ -207,10 +221,13 @@ jobs:
         run: |
           set -euo pipefail
           short_m=$(cygpath -m "$SHORT_WORKSPACE")
+          sys_tar="$(cygpath -u -S)/tar.exe"
           archive=".builder-ci/submodules-cache/submodules.tar.zst"
           if [ "${{ steps.cache-submodules.outputs.cache-hit }}" = "true" ] && [ -f "$archive" ]; then
             echo "Restoring submodules directly into $SHORT_WORKSPACE..."
-            zstd -dc "$archive" | "$(cygpath -u -S)/tar.exe" -xf - -C "$short_m"
+            if ! "$sys_tar" --zstd -xf "$archive" -C "$short_m"; then
+              zstd -dc "$archive" | "$sys_tar" -xf - -C "$short_m"
+            fi
             rm -f "$archive"
             echo "source=cache" >> "$GITHUB_OUTPUT"
           else
@@ -219,7 +236,9 @@ jobs:
             mkdir -p .builder-ci/submodules-cache
             paths_file="$(cygpath -u "$RUNNER_TEMP")/submodule-paths.txt"
             tar --posix --exclude='.git' -cf - -T "$paths_file" | zstd -T0 -3 -f -o "$archive"
-            zstd -dc "$archive" | "$(cygpath -u -S)/tar.exe" -xf - -C "$short_m"
+            if ! "$sys_tar" --zstd -xf "$archive" -C "$short_m"; then
+              zstd -dc "$archive" | "$sys_tar" -xf - -C "$short_m"
+            fi
             echo "source=clone" >> "$GITHUB_OUTPUT"
           fi
 
@@ -261,9 +280,12 @@ jobs:
         run: |
           set -euo pipefail
           deps_dir="$(cygpath -m "$RUNNER_TEMP")/deps-release"
+          script="$(cygpath -m "$GITHUB_WORKSPACE")/.builder-ci/.github/scripts/release_deps.py"
           mkdir -p build/tmp
-          if python "$(cygpath -m "$GITHUB_WORKSPACE")/.builder-ci/.github/scripts/release_deps.py" \
-            reassemble --input-dir "$deps_dir" \
+          if python "$script" extract --input-dir "$deps_dir" --dest-dir build/tmp; then
+            echo "restored=true" >> "$GITHUB_OUTPUT"
+          elif rm -rf build/tmp/Libraries build/tmp/ThirdParty \
+            && python "$script" reassemble --input-dir "$deps_dir" \
             | zstd -dc | "$(cygpath -u -S)/tar.exe" -xf - -C build/tmp; then
             echo "restored=true" >> "$GITHUB_OUTPUT"
           else
@@ -440,10 +462,15 @@ jobs:
             --pattern "$CCACHE_PACKAGE.zip" --output "$temp/ccache.zip"
           echo "$CCACHE_SHA256  $temp/ccache.zip" | sha256sum -c -
           python -m zipfile -e "$temp/ccache.zip" "$temp"
+          mkdir -p "$temp/ccache-tmp"
           ccache=$(cygpath -w "$temp/$CCACHE_PACKAGE/ccache.exe")
+          ccache_dir=$(cygpath -w "$temp/ccache-data")
+          ccache_tmp=$(cygpath -w "$temp/ccache-tmp")
           echo "ASTRAGRAM_CCACHE=$ccache" >> "$GITHUB_ENV"
           echo "AYUGRAM_CCACHE=$ccache" >> "$GITHUB_ENV"
-          echo "CCACHE_DIR=$(cygpath -w "$temp/ccache-data")" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$ccache_dir" >> "$GITHUB_ENV"
+          echo "CCACHE_TEMPDIR=$ccache_tmp" >> "$GITHUB_ENV"
+          CCACHE_DIR="$ccache_dir" CCACHE_TEMPDIR="$ccache_tmp" "$temp/$CCACHE_PACKAGE/ccache.exe" --show-config | grep -iE 'inode_cache|temporary_dir|cache_dir' || true
 
       - name: Restore compiler cache.
         id: cache-ccache
@@ -459,9 +486,12 @@ jobs:
         id: build-app
         shell: cmd
         working-directory: ${{ env.SHORT_WORKSPACE }}
+        env:
+          EFFECTIVE_BUILD_JOBS: ${{ steps.cache-ccache.outputs.cache-matched-key != '' && env.WARM_BUILD_JOBS || env.BUILD_JOBS }}
         run: |
+          echo Using build jobs: %EFFECTIVE_BUILD_JOBS%
           "%ASTRAGRAM_CCACHE%" -z || exit /b 1
-          python scripts/build.py --jobs %BUILD_JOBS% --pack --clean-pack
+          python scripts/build.py --jobs %EFFECTIVE_BUILD_JOBS% --pack --clean-pack
 
       - name: Stage prebuilt Rust widget helper for caching.
         id: stage-rust
@@ -508,7 +538,24 @@ jobs:
         run: |
           set -euo pipefail
           ccache=$(cygpath -u "$ASTRAGRAM_CCACHE")
-          "$ccache" --show-stats
+          "$ccache" --show-stats -v
+          python - <<'PY'
+          import os, time
+          from pathlib import Path
+          root = Path(os.environ["CCACHE_DIR"])
+          now = time.time()
+          buckets = {"<2h": [0, 0], "2h-12h": [0, 0], ">12h": [0, 0]}
+          for p in root.rglob("*"):
+              if not p.is_file():
+                  continue
+              st = p.stat()
+              age = now - st.st_mtime
+              key = "<2h" if age < 7200 else ("2h-12h" if age < 43200 else ">12h")
+              buckets[key][0] += 1
+              buckets[key][1] += st.st_size
+          for k, (cnt, sz) in buckets.items():
+              print(f"ccache age {k}: {cnt} files, {sz / (1024 * 1024):.1f} MiB")
+          PY
           hits=$("$ccache" --print-stats | tr -d '\r' | awk -F'\t' '$1=="direct_cache_hit"||$1=="preprocessed_cache_hit"{s+=$2} END{print s+0}')
           misses=$("$ccache" --print-stats | tr -d '\r' | sed -n 's/^cache_miss\t//p' | head -1)
           case "$misses" in (*[!0-9]*|'') misses=0;; esac

@@ -277,6 +277,35 @@ def reassemble_stream(input_dir: Path, out_stream) -> int:
     return total
 
 
+def extract_tar_zst(input_dir: Path, dest_dir: Path, tar_exe: str | None = None) -> int:
+    """将分片 .tar.zst 经原生管道直接送入 tar --zstd 解压，避免外层 shell 与模拟 zstd 开销。"""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if tar_exe is None:
+        if sys.platform == "win32":
+            system_root = os.environ.get("SystemRoot", r"C:\Windows")
+            tar_exe = str(Path(system_root) / "System32" / "tar.exe")
+        else:
+            tar_exe = "tar"
+    proc = subprocess.Popen(
+        [tar_exe, "--zstd", "-xf", "-", "-C", str(dest_dir)],
+        stdin=subprocess.PIPE,
+    )
+    assert proc.stdin is not None
+    try:
+        total = reassemble_stream(input_dir, proc.stdin)
+    except BrokenPipeError:
+        total = 0
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"{tar_exe} --zstd failed with exit code {rc}")
+    return total
+
+
 def _write_outputs(values: dict[str, str]) -> None:
     target = os.environ.get("GITHUB_OUTPUT")
     if not target:
@@ -306,6 +335,10 @@ def main() -> int:
     rs = sub.add_parser("reassemble")
     rs.add_argument("--input-dir", type=Path, required=True)
 
+    ex = sub.add_parser("extract")
+    ex.add_argument("--input-dir", type=Path, required=True)
+    ex.add_argument("--dest-dir", type=Path, required=True)
+
     args = parser.parse_args()
     try:
         if args.command == "download":
@@ -331,6 +364,10 @@ def main() -> int:
                 input_file=args.input_file,
                 keep=args.keep,
             )
+            return 0
+        if args.command == "extract":
+            total = extract_tar_zst(args.input_dir, args.dest_dir)
+            print(f"Extracted {total} compressed bytes directly via native tar --zstd.", file=sys.stderr, flush=True)
             return 0
         if sys.platform == "win32":
             import msvcrt
