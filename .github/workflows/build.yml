@@ -51,7 +51,7 @@ jobs:
 
     env:
       BUILD_JOBS: '4'
-      WARM_BUILD_JOBS: '8'
+      WARM_BUILD_JOBS: '6'
       ASTRAGRAM_TARGET: &target winarm64
       ASTRAGRAM_TOOLSET_VERSION: &toolset_version '14.52'
       ASTRAGRAM_CMAKE_TOOLSET: &cmake_toolset v145
@@ -70,10 +70,9 @@ jobs:
       CCACHE_PACKAGE: ccache-4.14.3-windows-aarch64
       CCACHE_SHA256: 4c12ee652936c83b7730ff16f93c86e9e905a91aed9549ce1304185f33c8b3e4
       CCACHE_TAG: v4.14.3
-      # 冷依赖已迁至公开 Release，单个完整热工作集约 1.6 GB，限制 2.5G 自动 LRU 淘汰旧代死对象。
-      CCACHE_MAXSIZE: 2.5G
+      # 冷依赖已迁至公开 Release，关闭 ccache 分片容量上限避免误驱逐大 PCH，仅靠 7 天过期与仓库总量护栏回收旧对象。
+      CCACHE_MAXSIZE: '0'
       CCACHE_COMPRESSLEVEL: '4'
-      CCACHE_LIMIT_MULTIPLE: '0.85'
       CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
       CCACHE_DEPEND: '1'
       CCACHE_INODECACHE: '1'
@@ -542,8 +541,8 @@ jobs:
           hits=$("$ccache" --print-stats | tr -d '\r' | awk -F'\t' '$1=="direct_cache_hit"||$1=="preprocessed_cache_hit"{s+=$2} END{print s+0}')
           misses=$("$ccache" --print-stats | tr -d '\r' | sed -n 's/^cache_miss\t//p' | head -1)
           case "$misses" in (*[!0-9]*|'') misses=0;; esac
-          # 按 CCACHE_MAXSIZE 做 LRU 瘦身并清理 14 天未命中的旧对象。
-          "$ccache" --evict-older-than=14d --cleanup
+          # 保持 7G 分片余量避免误淘汰大 PCH，清理 7 天未命中的旧对象控制体积。
+          "$ccache" --evict-older-than=7d --cleanup
           after_bytes=$(python -c 'import os; from pathlib import Path; print(sum(p.stat().st_size for p in Path(os.environ["CCACHE_DIR"]).rglob("*") if p.is_file()))')
           pruned_bytes=$(( before_bytes > after_bytes ? before_bytes - after_bytes : 0 ))
           echo "ccache size: $((before_bytes / 1048576)) MiB -> $((after_bytes / 1048576)) MiB (pruned $((pruned_bytes / 1048576)) MiB)"
