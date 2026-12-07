@@ -82,7 +82,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$GITHUB_ACTOR" = "KiritoXDone"
+          case "$GITHUB_ACTOR" in
+            "astragram-release-dispatcher[bot]"|"KiritoXDone") ;;
+            *) echo "Unauthorized dispatcher: $GITHUB_ACTOR" >&2; exit 1 ;;
+          esac
 
       - name: Configure Windows Defender exclusions.
         shell: pwsh
@@ -174,7 +177,10 @@ jobs:
           APP_UPDATE_VERSION: ${{ inputs.appupdateversion }}
         run: |
           set -euo pipefail
-          test "$GITHUB_ACTOR" = "KiritoXDone"
+          case "$GITHUB_ACTOR" in
+            "astragram-release-dispatcher[bot]"|"KiritoXDone") ;;
+            *) echo "Unauthorized dispatcher: $GITHUB_ACTOR" >&2; exit 1 ;;
+          esac
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$SOURCE_REF" = "refs/heads/main"
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
