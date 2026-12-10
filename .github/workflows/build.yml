@@ -26,11 +26,11 @@ on:
         required: false
         type: string
       version:
-        description: Display version from the source commit.
+        description: Requested release display version.
         required: true
         type: string
       appupdateversion:
-        description: Update version from the source commit.
+        description: Requested release update code.
         required: true
         type: string
 
@@ -119,6 +119,13 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+
+      - name: Apply Beta release version.
+        if: ${{ !inputs.build_only && endsWith(inputs.version, '-beta') }}
+        shell: bash
+        env:
+          BETA_VERSION: ${{ inputs.version }}
+        run: python scripts/build_support/version.py "$BETA_VERSION"
 
       - name: Check out cache maintenance scripts.
         uses: actions/checkout@v7
